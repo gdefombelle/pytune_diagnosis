@@ -16,6 +16,7 @@ from pytune_dsp.utils.pianos import infer_era_from_year
 from app.core.diagnosis_pipeline import analyze_note
 from app.services.sse_publisher import publish_event
 from app.models.models import slim_note_analysis
+from app.utils.reference import resolve_reference
 
 from pytune_data.minio_client import (
     minio_client,
@@ -228,7 +229,8 @@ async def ws_diagnosis(ws: WebSocket):
 
                 meta = json.loads(meta_bytes.decode("utf-8"))
                 note_expected = meta["note_expected"]
-                expected_freq = midi_to_freq(note_expected)
+                reference, a4 = resolve_reference(meta)
+                expected_freq = midi_to_freq(note_expected, a4)
                 expected_note_name = freq_to_note(expected_freq)
                 diagnosis_mode = (meta.get("diagnosis_mode") or "full_chromatic").lower()
                 sequence_policy = (meta.get("sequence_policy") or "strict_order").lower()
@@ -349,6 +351,8 @@ async def ws_diagnosis(ws: WebSocket):
                     "midi": note_expected,
                     "noteName": best_slim.get("note_name") if best_slim else None,
                     **(best_slim or {}),
+                    "reference": reference.model_dump() if reference is not None else None,
+                    "expected_freq_hz": expected_freq,
                     "piano": {
                         "id": piano_id,
                         "type": piano_type,
