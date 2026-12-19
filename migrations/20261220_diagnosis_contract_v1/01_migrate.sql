@@ -216,4 +216,21 @@ COMMENT ON TABLE pytune_schema_migrations IS 'Créée par 20261220_diagnosis_con
 \endif
 INSERT INTO pytune_schema_migrations (id) VALUES ('20261220_diagnosis_contract_v1') ON CONFLICT DO NOTHING;
 \endif
+
+-- Les objets créés ici appartiennent au propriétaire de diagnosis_note, même si le script
+-- est lancé par un superutilisateur (sinon le service n'a pas le droit d'écrire les profils).
+-- Le registre ne change de propriétaire que s'il a été créé par cette migration.
+DO $owner$
+DECLARE
+    proprietaire name;
+BEGIN
+    SELECT pg_get_userbyid(relowner) INTO proprietaire FROM pg_class WHERE oid = 'diagnosis_note'::regclass;
+    EXECUTE format('ALTER TABLE diagnosis_tuning_profile OWNER TO %I', proprietaire);
+    EXECUTE format('ALTER FUNCTION diagnosis_note_assign_take() OWNER TO %I', proprietaire);
+    IF obj_description('pytune_schema_migrations'::regclass, 'pg_class') = 'Créée par 20261220_diagnosis_contract_v1' THEN
+        EXECUTE format('ALTER TABLE pytune_schema_migrations OWNER TO %I', proprietaire);
+    END IF;
+    RAISE NOTICE 'Propriétaire des objets de la migration : %', proprietaire;
+END
+$owner$;
 COMMIT;
