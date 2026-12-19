@@ -13,6 +13,7 @@ from pytune_dsp.types.schemas import NoteAnalysisResult
 from pytune_dsp.utils.note_utils import freq_to_note, midi_to_freq
 from pytune_dsp.utils.pianos import infer_era_from_year
 
+from app.contract.measurement import build_measurement
 from app.core.diagnosis_pipeline import analyze_note
 from app.services.sse_publisher import publish_event
 from app.models.models import slim_note_analysis
@@ -333,6 +334,10 @@ async def ws_diagnosis(ws: WebSocket):
                         best_stream_index = r.get("stream_index")
 
                 # 4️⃣ Construction du payload de réponse (SLIM)
+                measurement = build_measurement(
+                    best, midi=note_expected, reference=reference,
+                    expected_freq_hz=expected_freq, mic_stream_id=str(best_stream_index),
+                ) if best and reference is not None else None
                 best_slim = slim_note_analysis(best) if best else None
                 # payload = {
                 #     "type": "analysis",
@@ -354,6 +359,7 @@ async def ws_diagnosis(ws: WebSocket):
                     **(best_slim or {}),
                     "reference": reference.model_dump() if reference is not None else None,
                     "expected_freq_hz": expected_freq,
+                    "measurement": measurement.model_dump(mode="json", exclude_none=True) if measurement else None,
                     "piano": {
                         "id": piano_id,
                         "type": piano_type,

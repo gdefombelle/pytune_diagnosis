@@ -1,4 +1,6 @@
 # pytune_diagnosis/sessions_diagnosis.py
+import logging
+
 from fastapi import APIRouter, Depends, HTTPException, Response
 from tortoise.exceptions import DoesNotExist
 from pytune_auth_common.models.schema import UserOut
@@ -20,9 +22,10 @@ from pytune_data.schemas import (
 )
 from typing import List, Optional
 from pytune_dsp.types.contract_v1 import TuningProfile
+from ..contract.measurement import MeasurementPayload, note_create_kwargs
 from ..tuning.store import compute_and_store, require_tuning_profile
 
-
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/sessions", tags=["diagnosis-sessions"])
 # -----------------------------
@@ -160,37 +163,33 @@ async def delete_session(session_id: int, user_out: UserOut = Depends(get_curren
 # Routes NOTES (= résultat par note)
 # -----------------------------
 
+class AddNoteV1Request(AddNoteRequest):
+    measurement: MeasurementPayload | None = None
+
+
 @router.post("/{session_id}/notes", summary="Add a diagnostic note")
 async def add_note(
     session_id: int,
-    req: AddNoteRequest,
+    req: AddNoteV1Request,
     user_out: UserOut = Depends(get_current_user)
 ):
     try:
         user = await User.get(id=user_out.id)
         session = await DiagnosisSession.get(id=session_id, user=user)
+        if req.measurement is not None:
+            reference = req.measurement.reference
+            low, high = reference.midi_range
+            if not low <= req.midi <= high:
+                raise HTTPException(422, "MIDI outside measurement reference range")
+            if reference.model_dump(mode="json") != session.reference:
+                logger.warning("reference_mismatch session_id=%s midi=%s", session_id, req.midi)
         if session.status == DiagnosisSessionStatus.CREATED:
             session.status = DiagnosisSessionStatus.RUNNING
             await session.save()
     except DoesNotExist:
         raise HTTPException(404, "Session not found")
 
-    note = await DiagnosisNote.create(
-        session_id=session_id,
-        midi=req.midi,
-        note_name=req.note_name,
-        f0=req.f0,
-        deviation_cents=req.deviation_cents,
-        confidence=req.confidence,
-        inharmonicity=req.inharmonicity,
-
-        # 🔥 Ajouter tous les champs optionnels
-        B_estimate=req.B_estimate,
-        partials=req.partials,
-        inharmonicity_curve=req.inharmonicity_curve,
-        spectral_fingerprint=req.spectral_fingerprint,
-        unison=req.unison,
-    )
+    note = await DiagnosisNote.create(**note_create_kwargs(req, session))
 
     # pass-thru to websocket if needed ???
     return {"ok": True, "note_id": note.id}
