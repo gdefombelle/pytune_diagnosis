@@ -1,10 +1,11 @@
 # pytune_diagnosis/sessions_diagnosis.py
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Response
 from tortoise.exceptions import DoesNotExist
 from pytune_auth_common.models.schema import UserOut
 from pytune_auth_common.services.auth_checks import get_current_user
 from pytune_data.models import (
     DiagnosisSession,
+    DiagnosisTuningProfile,
     DiagnosisNote,
     DiagnosisSessionStatus,
     User,
@@ -18,6 +19,8 @@ from pytune_data.schemas import (
     AddNoteRequest
 )
 from typing import List, Optional
+from pytune_dsp.types.contract_v1 import TuningProfile
+from ..tuning.store import compute_and_store, require_tuning_profile
 
 
 
@@ -203,3 +206,34 @@ async def list_notes(session_id: int, user_out: UserOut = Depends(get_current_us
 
     notes = await DiagnosisNote.filter(session=session).order_by("midi")
     return notes
+
+
+@router.post(
+    "/{session_id}/tuning-profile",
+    dependencies=[Depends(require_tuning_profile)],
+    response_model=TuningProfile,
+    responses={201: {"model": TuningProfile}},
+)
+async def post_tuning_profile(
+    session_id: int, response: Response, user_out: UserOut = Depends(get_current_user),
+):
+    session = await get_session(session_id, user_out)
+    try:
+        profile, created = await compute_and_store(session)
+    except DoesNotExist:
+        raise HTTPException(404, "Session not found")
+    response.status_code = 201 if created else 200
+    return profile
+
+
+@router.get(
+    "/{session_id}/tuning-profile",
+    dependencies=[Depends(require_tuning_profile)],
+    response_model=TuningProfile,
+)
+async def get_tuning_profile(session_id: int, user_out: UserOut = Depends(get_current_user)):
+    session = await get_session(session_id, user_out)
+    current = await DiagnosisTuningProfile.filter(session_id=session.id, is_current=True).first()
+    if current is None:
+        raise HTTPException(404, "Tuning profile not found")
+    return TuningProfile.model_validate(current.profile)
