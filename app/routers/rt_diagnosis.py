@@ -1,17 +1,16 @@
 # app/routers/diagnosis_router.py
 import asyncio
-import json
 import struct
 import time
 import wave
+import numpy as np
+import json
 from datetime import datetime, timezone
 from io import BytesIO
-
-import numpy as np
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
 from pytune_dsp.types.schemas import NoteAnalysisResult
-from pytune_dsp.utils.note_utils import midi_to_freq
+from pytune_dsp.utils.note_utils import freq_to_note, midi_to_freq
 from pytune_dsp.utils.pianos import infer_era_from_year
 
 from app.core.diagnosis_pipeline import analyze_note
@@ -25,8 +24,7 @@ from pytune_data.minio_client import (
 
 router = APIRouter(prefix="/diag")
 
-import numpy as np
-import json
+
 
 _DIAG_AUDIO_BUCKET_READY = False
 
@@ -79,7 +77,7 @@ def _build_diag_audio_object_key(
 def _upload_diag_audio_sync(
     *,
     session_id: int | None,
-    midi: int,
+    midi_expected: int,
     stream_index: int,
     signal: np.ndarray,
     sample_rate: int,
@@ -87,6 +85,8 @@ def _upload_diag_audio_sync(
     sequence_policy: str,
     piano_meta: dict,
     meta_stream: dict,
+    analysis_summary: dict | None = None,
+    selected_as_best: bool = False,
 ) -> dict:
     """
     Fonction synchrone exécutée dans un thread via asyncio.to_thread().
@@ -94,7 +94,7 @@ def _upload_diag_audio_sync(
     _ensure_diag_audio_bucket()
 
     wav_bytes = _float32_to_wav_bytes(signal, sample_rate)
-    object_key = _build_diag_audio_object_key(session_id, midi, stream_index)
+    object_key = _build_diag_audio_object_key(session_id, midi_expected, stream_index)
 
     minio_client.client.put_object(
         bucket_name=PYTUNE_DIAGNOSIS_AUDIO_BUCKET,
@@ -103,6 +103,8 @@ def _upload_diag_audio_sync(
         length=len(wav_bytes),
         content_type="audio/wav",
     )
+
+    analysis_summary = analysis_summary or {}
 
     return {
         "audio_object_key": object_key,
@@ -114,34 +116,59 @@ def _upload_diag_audio_sync(
         "audio_channels": 1,
         "audio_meta": {
             "stream_index": stream_index,
+            "selected_as_best": bool(selected_as_best),
             "diagnosis_mode": diagnosis_mode,
             "sequence_policy": sequence_policy,
             "piano_id": piano_meta.get("id"),
             "piano_type": piano_meta.get("type"),
             "piano_era": piano_meta.get("era"),
+            "expected_midi": int(midi_expected),
+            "expected_note": analysis_summary.get("expected_note"),
+            "detected_midi": analysis_summary.get("detected_midi"),
+            "detected_note": analysis_summary.get("detected_note"),
+            "detected_f0": analysis_summary.get("detected_f0"),
+            "confidence": analysis_summary.get("confidence"),
+            "valid": analysis_summary.get("valid"),
             "meta_stream": meta_stream or {},
         },
     }
+    
 
 
 async def _upload_diag_audio_batch_background(
     *,
     session_id: int | None,
-    midi: int,
+    midi_expected: int,
     diagnosis_mode: str,
     sequence_policy: str,
     piano_meta: dict,
     signals: list[tuple[int, np.ndarray, dict]],
+    results: list[dict],
+    best_stream_index: int | None,
+    expected_note_name: str,
 ) -> None:
     """
     Upload en arrière-plan, sans bloquer la réponse WS.
     """
     try:
         for i, (sr, sig, meta_stream) in enumerate(signals):
+            result_i = next((r for r in results if r.get("stream_index") == i), {}) or {}
+            analysis_i = result_i.get("analysis") or {}
+            guessed_i = analysis_i.get("guessed_note") or {}
+
+            analysis_summary = {
+                "expected_note": expected_note_name,
+                "detected_midi": analysis_i.get("midi"),
+                "detected_note": analysis_i.get("note_name"),
+                "detected_f0": analysis_i.get("f0"),
+                "confidence": guessed_i.get("confidence", analysis_i.get("confidence")),
+                "valid": analysis_i.get("valid"),
+            }
+
             await asyncio.to_thread(
                 _upload_diag_audio_sync,
                 session_id=session_id,
-                midi=midi,
+                midi_expected=midi_expected,
                 stream_index=i,
                 signal=sig,
                 sample_rate=sr,
@@ -149,8 +176,11 @@ async def _upload_diag_audio_batch_background(
                 sequence_policy=sequence_policy,
                 piano_meta=piano_meta,
                 meta_stream=meta_stream,
+                analysis_summary=analysis_summary,
+                selected_as_best=(best_stream_index == i),
             )
-        print(f"✅ Uploaded diagnosis audio samples for session={session_id}, midi={midi}")
+
+        print(f"✅ Uploaded diagnosis audio samples for session={session_id}, midi_expected={midi_expected}")
     except Exception as e:
         print(f"⚠️ Failed to upload diagnosis audio samples: {e}")
 
@@ -199,6 +229,7 @@ async def ws_diagnosis(ws: WebSocket):
                 meta = json.loads(meta_bytes.decode("utf-8"))
                 note_expected = meta["note_expected"]
                 expected_freq = midi_to_freq(note_expected)
+                expected_note_name = freq_to_note(expected_freq)
                 diagnosis_mode = (meta.get("diagnosis_mode") or "full_chromatic").lower()
                 sequence_policy = (meta.get("sequence_policy") or "strict_order").lower()
                 # --- Choix stratégie F0 selon le mode de diag ---
@@ -257,7 +288,7 @@ async def ws_diagnosis(ws: WebSocket):
                     dur = len(sig) / sr
                     try:
                         res: NoteAnalysisResult = analyze_note(
-                            note_name=str(note_expected),
+                            note_name=expected_note_name,
                             expected_freq=expected_freq,
                             signal=sig,
                             sr=sr,
@@ -285,6 +316,8 @@ async def ws_diagnosis(ws: WebSocket):
 
                 # 3️⃣ Sélection du meilleur flux (confiance max)
                 best, best_score = None, -1.0
+                best_stream_index = None
+
                 for r in results:
                     a = r.get("analysis")
                     if not a:
@@ -294,6 +327,7 @@ async def ws_diagnosis(ws: WebSocket):
                     if conf > best_score:
                         best_score = conf
                         best = a
+                        best_stream_index = r.get("stream_index")
 
                 # 4️⃣ Construction du payload de réponse (SLIM)
                 best_slim = slim_note_analysis(best) if best else None
@@ -337,7 +371,7 @@ async def ws_diagnosis(ws: WebSocket):
                 asyncio.create_task(
                     _upload_diag_audio_batch_background(
                         session_id=meta.get("sessionId"),
-                        midi=note_expected,
+                        midi_expected=note_expected,
                         diagnosis_mode=diagnosis_mode,
                         sequence_policy=sequence_policy,
                         piano_meta={
@@ -346,6 +380,9 @@ async def ws_diagnosis(ws: WebSocket):
                             "era": piano_era,
                         },
                         signals=signals,
+                        results=results,
+                        best_stream_index=best_stream_index,
+                        expected_note_name=expected_note_name,
                     )
                 )
                 continue

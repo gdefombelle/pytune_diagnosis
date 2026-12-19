@@ -6,7 +6,6 @@ _SENSITIVE_FIELDS = {
     "response",
     "guesses",
     "streams_debug",
-    "time_librosa_ms",
     "time_essentia_ms",
     "time_pfd_ms",
     "time_parallel_ms",

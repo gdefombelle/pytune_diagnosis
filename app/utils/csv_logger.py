@@ -16,7 +16,6 @@ HEADERS = [
     "expected_note",
     "expected_freq",
     "f0_seed_note",
-    "librosa_f0", "librosa_conf",
     "essentia_f0", "essentia_conf",
     "hps_f0", "hps_q",
     "hpsm_f0", "hpsm_q",

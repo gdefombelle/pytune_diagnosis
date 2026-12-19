@@ -32,10 +32,13 @@ async def create_session(
 ):
     user = await User.get(id=user_out.id)
 
-    # Vérifier s'il existe déjà une session active pour ce piano
     existing = await DiagnosisSession.filter(
         user=user,
-        pianomodel_user_id=req.pianomodel_user_id
+        pianomodel_user_id=req.pianomodel_user_id,
+        status__in=[
+            DiagnosisSessionStatus.CREATED,
+            DiagnosisSessionStatus.RUNNING,
+        ]
     ).order_by("-id").first()
 
     if existing:
@@ -49,7 +52,6 @@ async def create_session(
         if existing.status == DiagnosisSessionStatus.CREATED:
             await existing.delete()
 
-    # Sinon créer une nouvelle session
     session = await DiagnosisSession.create(
         user=user,
         pianomodel_user_id=req.pianomodel_user_id,

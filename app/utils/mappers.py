@@ -14,12 +14,14 @@ def map_note_result(dsp_result: DSPNoteResult) -> ApiNoteResult:
         expected_freq=dsp_result.expected_freq,
         harmonics=dsp_result.harmonics,
         partials=dsp_result.partials,
+        partials_detail=dsp_result.partials_detail,
         inharmonicity=[] if dsp_result.inharmonicity is None else dsp_result.inharmonicity,
         spectral_fingerprint=[] if dsp_result.spectral_fingerprint is None else dsp_result.spectral_fingerprint.tolist(),
         harmonic_spectrum_raw=[] if dsp_result.harmonic_spectrum_raw is None else dsp_result.harmonic_spectrum_raw.tolist(),
         harmonic_spectrum_norm=[] if dsp_result.harmonic_spectrum_norm is None else dsp_result.harmonic_spectrum_norm.tolist(),
         inharmonicity_avg=dsp_result.inharmonicity_avg,
         B_estimate=dsp_result.B_estimate,
+        inharmonicity_fit=dsp_result.inharmonicity_fit,
         guessed_note=(
             None if dsp_result.guessed_note is None else
             GuessNoteResult(

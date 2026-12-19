@@ -7,7 +7,7 @@ from typing import Any
 from pytune_dsp.types.schemas import NoteAnalysisResult, GuessNoteResult
 from pytune_dsp.types.dataclasses import AudioChannelInput
 from pytune_dsp.analysis.partials import compute_partials_fft_peaks
-from pytune_dsp.analysis.inharmonicity import compute_inharmonicity_avg, estimate_B
+from pytune_dsp.analysis.inharmonicity import compute_inharmonicity_avg, estimate_B, estimate_B_v2_joint
 from pytune_dsp.analysis.spectrum import harmonic_spectrum_fft
 from pytune_dsp.analysis.response import compute_response
 from pytune_dsp.utils.note_utils import freq_to_midi, freq_to_note
@@ -437,7 +437,10 @@ def analyze_note(
 
     start_all = time.perf_counter()
 
+    # ──────────────────────────────────────────────
     # 1) PRIMARY SEED STRATEGY
+    # ──────────────────────────────────────────────
+
     seed_decision, seed_timings = _detect_primary_seed(
         signal=signal,
         sr=sr,
@@ -494,10 +497,14 @@ def analyze_note(
     seed_note_name = freq_to_note(f0_seed)
 
     print(green(
-        f"🌱 primary seed {seed_method} → {f0_seed:.3f} Hz | guessed={seed_note_name} | Δexpected={dev_seed_cents:.1f}c"
+        f"🌱 primary seed {seed_method} → {f0_seed:.3f} Hz | "
+        f"guessed={seed_note_name} | Δexpected={dev_seed_cents:.1f}c"
     ))
 
-    # 2) PRECISION REFINEMENT (HPS for analysis, HP_v2 for final refinement)
+    # ──────────────────────────────────────────────
+    # 2) PRECISION REFINEMENT
+    # ──────────────────────────────────────────────
+
     refine_decision, refine_timings = _refine_precision_from_seed(
         signal=signal,
         sr=sr,
@@ -521,14 +528,14 @@ def analyze_note(
     refined_midi = int(round(freq_to_midi(f0_ref)))
     dev_cents = _cents_delta(f0_ref, expected_freq)
 
-    # 2bis) EXPECTED mismatch resolver
-    # If the expected-guided path lands on a different note than the requested one,
-    # run the robust uninformed detector and use it as the found note.
+    # ──────────────────────────────────────────────
+    # 2bis) EXPECTED MISMATCH RESOLVER
+    # ──────────────────────────────────────────────
+
     uninformed_mismatch_resolver = None
+    expected_note_name = freq_to_note(expected_freq)
 
     if use_informed_expected and seed_decision.selected is not None:
-        expected_note_name = freq_to_note(expected_freq)
-
         if refined_note_name != expected_note_name:
             print(yellow(
                 f"⚠️ expected mismatch → expected={expected_note_name} | "
@@ -547,8 +554,6 @@ def analyze_note(
                     uninformed_mismatch_resolver.get("method") or "detect_f0_seed_uninformed"
                 )
 
-                # Only switch if the uninformed detector really identifies another note
-                # and returns a plausible pitch.
                 if alt_f0 > 20 and alt_note_name != expected_note_name:
                     print(green(
                         f"🔁 mismatch resolved by uninformed seed → "
@@ -557,9 +562,10 @@ def analyze_note(
 
                     f0_seed = alt_f0
                     seed_confidence = max(seed_confidence, alt_conf)
-                    seed_method = f"{seed_method}+mismatch_resolved"
+                    seed_method = alt_method
+                    dev_seed_cents = _cents_delta(f0_seed, expected_freq)
+                    seed_note_name = freq_to_note(f0_seed)
 
-                    # Re-run precision refinement from the uninformed seed
                     refine_decision, refine_timings = _refine_precision_from_seed(
                         signal=signal,
                         sr=sr,
@@ -590,8 +596,12 @@ def analyze_note(
         and seed_confidence >= 0.25
     )
 
+    # ──────────────────────────────────────────────
     # 3) ACOUSTIC ANALYSIS ON REFINED F0
+    # ──────────────────────────────────────────────
+
     unison = analyze_unison(signal, sr, f0_ref, refined_midi, piano_type, era)
+
     print(gray(
         f"🎛 unison: n={getattr(unison, 'detected_n_components', '?')} "
         f"beat={fmt_val(getattr(unison, 'beat_hz_estimate', '?'))}Hz "
@@ -599,13 +609,130 @@ def analyze_note(
     ))
 
     harmonics, partials, inharm = compute_partials_fft_peaks(
-        signal, sr, f0_ref, nb_partials=8, search_width_cents=60, pad_factor=2
+        signal,
+        sr,
+        f0_ref,
+        nb_partials=8,
+        search_width_cents=90,
+        pad_factor=2,
     )
-    part_freqs = [float(p[0]) for p in partials]
 
-    B_final = estimate_B(f0_ref, part_freqs) if compute_inharm else None
-    avg_inh = compute_inharmonicity_avg(inharm) if compute_inharm else None
-    print(gray(f"inharm avg={fmt_val(avg_inh)}  B={fmt_val(B_final)}"))
+    def filter_partials_for_B(
+        partials_in: list[tuple[float, float, float, int]],
+        f0_reference: float,
+        max_k: int = 8,
+        min_snr: float = 1.5,
+        max_cents_from_harmonic: float = 90.0,
+    ) -> list[tuple[float, float, float, int]]:
+        filtered: list[tuple[float, float, float, int]] = []
+
+        for f_est, amp, snr, k in partials_in:
+            if f_est <= 0 or f0_reference <= 0:
+                continue
+
+            if k < 2:
+                continue
+
+            if k > max_k:
+                continue
+
+            if snr < min_snr:
+                continue
+
+            expected_harmonic = k * f0_reference
+            cents = 1200.0 * np.log2(f_est / expected_harmonic)
+
+            if abs(cents) > max_cents_from_harmonic:
+                continue
+
+            filtered.append((float(f_est), float(amp), float(snr), int(k)))
+
+        return filtered
+
+    partials_clean = filter_partials_for_B(
+        partials,
+        f0_ref,
+        max_k=8,
+        min_snr=1.5,
+        max_cents_from_harmonic=90.0,
+    )
+
+    part_freqs = [float(p[0]) for p in partials_clean]
+
+    B_legacy = (
+        estimate_B(f0_ref, partials_clean)
+        if compute_inharm and len(part_freqs) >= 3
+        else None
+    )
+
+    if compute_inharm and len(partials_clean) >= 3:
+        B_v2_payload = estimate_B_v2_joint(
+            partials_clean,
+            f0_ref=f0_ref,
+            k_start=2,
+            min_partials=3,
+            pair_bonus=1.25,
+        )
+    else:
+        B_v2_payload = {
+            "ok": False,
+            "B": None,
+            "f0_joint": None,
+            "f0_delta_cents": None,
+            "rms_cents": None,
+            "reason": "not_enough_partials_or_disabled",
+        }
+
+    # Version explicite du contrat scientifique pour faciliter le rollback et
+    # la comparaison des sessions produites avant/après migration.
+    B_v2_payload.setdefault("algorithm_version", "essentia-partials-v1")
+
+    B_final = B_v2_payload.get("B") if B_v2_payload.get("ok") else B_legacy
+    # Contrat explicite pour la courbe de Railsback: chaque mesure conserve
+    # son numéro harmonique réel, sa fréquence observée, sa référence et les
+    # écarts bruts puis résiduels au modèle ajusté.
+    partials_detail = []
+    for f_est, amp, snr, k in partials_clean:
+        expected_hz = float(k * f0_ref)
+        raw_cents = float(1200.0 * np.log2(f_est / expected_hz)) if expected_hz > 0 else None
+        model_cents = None
+        if B_final is not None and f0_ref > 0:
+            model_hz = float(k * f0_ref * np.sqrt(1.0 + float(B_final) * (k ** 2)))
+            if model_hz > 0:
+                model_cents = float(1200.0 * np.log2(f_est / model_hz))
+        partials_detail.append({
+            "k": int(k),
+            "measured_hz": float(f_est),
+            "expected_hz": expected_hz,
+            "amplitude": float(amp),
+            "snr": float(snr),
+            "raw_deviation_cents": raw_cents,
+            "model_residual_cents": model_cents,
+            "accepted": True,
+        })
+
+    # La fondamentale (k=1) n'est pas un indicateur d'inharmonicité : elle
+    # sert de référence. La moyenne exposée est donc calculée sur les
+    # partiels supérieurs réellement retenus pour le fit.
+    avg_inh = (
+        compute_inharmonicity_avg(
+            [float(p["raw_deviation_cents"]) for p in partials_detail if p["raw_deviation_cents"] is not None]
+        )
+        if compute_inharm
+        else None
+    )
+
+    print(gray(
+        f"inharm avg={fmt_val(avg_inh)} | "
+        f"partials={len(partials)} clean={len(partials_clean)} | "
+        f"B_legacy={fmt_val(B_legacy)} | "
+        f"B_v2={fmt_val(B_v2_payload.get('B'))} | "
+        f"f0_joint={fmt_val(B_v2_payload.get('f0_joint'))} | "
+        f"Δf0={fmt_val(B_v2_payload.get('f0_delta_cents'))}c | "
+        f"rms={fmt_val(B_v2_payload.get('rms_cents'))}c | "
+        f"reason={B_v2_payload.get('reason')} | "
+        f"B_used={fmt_val(B_final)}"
+    ))
 
     spec = np.abs(np.fft.rfft(signal))
     spec /= (np.max(spec) or 1)
@@ -619,41 +746,53 @@ def analyze_note(
         print(gray("📈 response curve computed"))
 
     t_total = (time.perf_counter() - start_all) * 1000
+
     print(green(
-        f"✅ DONE — guessed={refined_note_name} | f0={f0_ref:.3f} Hz | conf={seed_confidence:.2f} | "
-        f"B={fmt_val(B_final)} | valid={valid} | total={t_total:.1f} ms"
+        f"✅ DONE — guessed={refined_note_name} | "
+        f"f0={f0_ref:.3f} Hz | "
+        f"conf={seed_confidence:.2f} | "
+        f"B={fmt_val(B_final)} | "
+        f"valid={valid} | "
+        f"total={t_total:.1f} ms"
     ))
 
+    # ──────────────────────────────────────────────
     # 4) DEBUG / SERIALIZATION
+    # ──────────────────────────────────────────────
+
     sub_informed = _extract_subresults(seed_decision.informed_guess)
     sub_partitioned = None
-    if seed_decision.partitioned_f0 or uninformed_mismatch_resolver is not None:
-        debug_payload = seed_decision.partitioned_debug_payload
-        if uninformed_mismatch_resolver is not None:
-            debug_payload = uninformed_mismatch_resolver.get("channel_debug", {}) or debug_payload
 
+    partitioned_like_result = uninformed_mismatch_resolver
+    if partitioned_like_result is None and seed_decision.partitioned_f0:
+        partitioned_like_result = {
+            "f0": seed_decision.partitioned_f0,
+            "confidence": seed_decision.partitioned_score,
+            "method": "detect_f0_seed_uninformed",
+            "channel_debug": seed_decision.partitioned_debug_payload,
+        }
+
+    if partitioned_like_result is not None:
         sub_partitioned = {
             "detect_f0_seed_uninformed": {
-                "f0": float(seed_decision.partitioned_f0) if seed_decision.partitioned_f0 else (
-                    float(uninformed_mismatch_resolver["f0"]) if uninformed_mismatch_resolver else None
-                ),
-                "conf": float(seed_decision.partitioned_score) if seed_decision.partitioned_f0 else (
-                    float(uninformed_mismatch_resolver.get("confidence") or 0.0) if uninformed_mismatch_resolver else 0.0
-                ),
-                "score": float(seed_decision.partitioned_score) if seed_decision.partitioned_f0 else (
-                    float(uninformed_mismatch_resolver.get("confidence") or 0.0) if uninformed_mismatch_resolver else 0.0
-                ),
-                "debug": debug_payload,
+                "f0": float(partitioned_like_result.get("f0") or 0.0),
+                "conf": float(partitioned_like_result.get("confidence") or 0.0),
+                "score": float(partitioned_like_result.get("confidence") or 0.0),
+                "debug": partitioned_like_result.get("channel_debug", {}) or {},
             }
         }
 
     sub_hps = _extract_subresults(refine_decision.hps_result)
+
     sub_hpsm = None
     if refine_decision.hps_best:
         sub_hpsm = {
             "hps_multi": {
                 "f0": float(refine_decision.hps_best.get("f0", 0)),
-                "conf": float(refine_decision.hps_best.get("conf", refine_decision.hps_best.get("quality", 0))),
+                "conf": float(refine_decision.hps_best.get(
+                    "conf",
+                    refine_decision.hps_best.get("quality", 0)
+                )),
                 "score": float(refine_decision.hps_best.get("score", 0)),
             }
         }
@@ -698,25 +837,57 @@ def analyze_note(
             "subresults": sub_informed,
         },
         "hps": {
-            "f0": refine_decision.hps_result.get("f0", 0.0) if isinstance(refine_decision.hps_result, dict) else None,
-            "confidence": refine_decision.hps_result.get("quality", 0.0) if isinstance(refine_decision.hps_result, dict) else None,
+            "f0": refine_decision.hps_result.get("f0", 0.0)
+            if isinstance(refine_decision.hps_result, dict)
+            else None,
+            "confidence": refine_decision.hps_result.get("quality", 0.0)
+            if isinstance(refine_decision.hps_result, dict)
+            else None,
             "method": "HPS",
             "subresults": sub_hps,
         },
         "hps_multi": {
-            "f0": refine_decision.hps_best.get("f0", 0.0) if refine_decision.hps_best else 0.0,
-            "confidence": refine_decision.hps_best.get("conf", refine_decision.hps_best.get("quality", 0.0)) if refine_decision.hps_best else 0.0,
+            "f0": refine_decision.hps_best.get("f0", 0.0)
+            if refine_decision.hps_best
+            else 0.0,
+            "confidence": refine_decision.hps_best.get(
+                "conf",
+                refine_decision.hps_best.get("quality", 0.0)
+            )
+            if refine_decision.hps_best
+            else 0.0,
             "method": "HPS-multi",
             "subresults": sub_hpsm,
+        },
+        "inharmonicity_v2": {
+            "B": B_v2_payload.get("B"),
+            "ok": B_v2_payload.get("ok"),
+            "reason": B_v2_payload.get("reason"),
+            "f0_joint": B_v2_payload.get("f0_joint"),
+            "f0_delta_cents": B_v2_payload.get("f0_delta_cents"),
+            "rms_cents": B_v2_payload.get("rms_cents"),
+            "n_partials": B_v2_payload.get("n_partials"),
+            "B_legacy": B_legacy,
         },
     }
 
     hps_payload: dict[str, Any] = {
-        "f0": refine_decision.hps_result.get("f0") if isinstance(refine_decision.hps_result, dict) else None,
-        "quality": refine_decision.hps_result.get("quality") if isinstance(refine_decision.hps_result, dict) else None,
-        "B": refine_decision.hps_result.get("B") if isinstance(refine_decision.hps_result, dict) else None,
+        "f0": refine_decision.hps_result.get("f0")
+        if isinstance(refine_decision.hps_result, dict)
+        else None,
+        "quality": refine_decision.hps_result.get("quality")
+        if isinstance(refine_decision.hps_result, dict)
+        else None,
+        "B": refine_decision.hps_result.get("B")
+        if isinstance(refine_decision.hps_result, dict)
+        else None,
         "method": "HPS-wrapper",
     }
+
+    # ──────────────────────────────────────────────
+    # 5) CSV DEBUG LOG
+    # ──────────────────────────────────────────────
+
     try:
         from datetime import datetime
         from app.utils.csv_logger import append_diagnosis_row
@@ -740,22 +911,62 @@ def analyze_note(
             "expected_note": freq_to_note(expected_freq),
             "expected_freq": fmt(expected_freq),
             "f0_seed_note": freq_to_note(f0_seed),
+
             "yinp_mode": yin_partition_mode if use_uninformed_partitioned else "",
-            "yinp_f0": fmt(seed_decision.partitioned_f0) if (use_uninformed_partitioned and seed_decision.partitioned_f0) else "",
-            "yinp_score": fmt(seed_decision.partitioned_score) if use_uninformed_partitioned else "",
-            "time_yinp_ms": fmt(seed_timings["partitioned_ms"], 2) if use_uninformed_partitioned else "",
+            "yinp_f0": fmt(seed_decision.partitioned_f0)
+            if (use_uninformed_partitioned and seed_decision.partitioned_f0)
+            else "",
+            "yinp_score": fmt(seed_decision.partitioned_score)
+            if use_uninformed_partitioned
+            else "",
+            "time_yinp_ms": fmt(seed_timings["partitioned_ms"], 2)
+            if use_uninformed_partitioned
+            else "",
+
             "essentia_f0": fmt(getattr(seed_decision.informed_guess, "f0", 0.0)),
             "essentia_conf": fmt(seed_decision.informed_confidence),
-            "hps_f0": fmt(refine_decision.hps_result.get("f0", 0.0) if isinstance(refine_decision.hps_result, dict) else 0.0),
-            "hps_q": fmt(refine_decision.hps_result.get("quality", 0.0) if isinstance(refine_decision.hps_result, dict) else 0.0),
-            "hpsm_f0": fmt(refine_decision.hps_best.get("f0", 0.0) if refine_decision.hps_best else 0.0),
-            "hpsm_q": fmt(refine_decision.hps_best.get("conf", refine_decision.hps_best.get("quality", 0.0)) if refine_decision.hps_best else 0.0),
+
+            "hps_f0": fmt(
+                refine_decision.hps_result.get("f0", 0.0)
+                if isinstance(refine_decision.hps_result, dict)
+                else 0.0
+            ),
+            "hps_q": fmt(
+                refine_decision.hps_result.get("quality", 0.0)
+                if isinstance(refine_decision.hps_result, dict)
+                else 0.0
+            ),
+            "hpsm_f0": fmt(
+                refine_decision.hps_best.get("f0", 0.0)
+                if refine_decision.hps_best
+                else 0.0
+            ),
+            "hpsm_q": fmt(
+                refine_decision.hps_best.get(
+                    "conf",
+                    refine_decision.hps_best.get("quality", 0.0)
+                )
+                if refine_decision.hps_best
+                else 0.0
+            ),
+
             "final_f0": fmt(f0_ref),
             "final_conf": fmt(seed_confidence),
             "delta_cents": fmt(dev_cents),
+
             "B": fmt_exp(B_final) if B_final is not None else "",
+            "B_legacy": fmt_exp(B_legacy) if B_legacy is not None else "",
+            "B_v2": fmt_exp(B_v2_payload.get("B")) if B_v2_payload.get("B") is not None else "",
+            "B_v2_ok": bool(B_v2_payload.get("ok")),
+            "B_v2_reason": B_v2_payload.get("reason"),
+            "B_v2_f0_joint": fmt(B_v2_payload.get("f0_joint")),
+            "B_v2_f0_delta_cents": fmt(B_v2_payload.get("f0_delta_cents")),
+            "B_v2_rms_cents": fmt(B_v2_payload.get("rms_cents")),
+            "B_v2_n_partials": B_v2_payload.get("n_partials"),
+
             "n_cordes": getattr(unison, "detected_n_components", None),
             "beat_hz": fmt(getattr(unison, "beat_hz_estimate", 0)),
+
             "valid": bool(valid),
             "t_total_ms": fmt(t_total, 2),
         })
@@ -765,27 +976,56 @@ def analyze_note(
     except Exception as e:
         print(red(f"⚠️  logging error: {e}"))
 
+    # ──────────────────────────────────────────────
+    # 6) RETURN API PAYLOAD
+    # ──────────────────────────────────────────────
+
     return NoteAnalysisResult(
         midi=refined_midi,
         note_name=refined_note_name,
         valid=bool(valid),
+
         f0=float(f0_ref),
         confidence=float(seed_confidence),
         deviation_cents=float(dev_cents),
         expected_freq=float(expected_freq),
+
         harmonics=harmonics,
         partials=part_freqs,
+        partials_detail=partials_detail,
         inharmonicity=inharm,
         inharmonicity_avg=avg_inh,
         B_estimate=B_final,
+        inharmonicity_fit=B_v2_payload,
+
         spectral_fingerprint=fingerprint.tolist(),
         harmonic_spectrum_raw=raw_fp,
         harmonic_spectrum_norm=norm_fp,
+
         guessed_note=guessed_note,
         guesses=guesses,
         hps=hps_payload,
         unison=safe_asdict(unison),
-        response=response_data,
+        response={
+            **(response_data or {}),
+            "inharmonicity_debug": {
+                "B_used": B_final,
+                "B_legacy": B_legacy,
+                "B_v2": B_v2_payload,
+                "partials_raw_count": len(partials),
+                "partials_clean_count": len(partials_clean),
+                "partials_clean": [
+                    {
+                        "f": float(f),
+                        "amp": float(amp),
+                        "snr": float(snr),
+                        "k": int(k),
+                    }
+                    for f, amp, snr, k in partials_clean
+                ],
+            },
+        },
+
         time_essentia_ms=seed_timings["informed_ms"],
         time_pfd_ms=refine_timings["hps_ms"],
         time_parallel_ms=t_total,
