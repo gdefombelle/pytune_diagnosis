@@ -430,9 +430,10 @@ def analyze_note(
     context_recent_weight: float = 0.0,
     recent_notes_hz: list[float] | None = None,
     context_cents_sigma: float = 50.0,
+    a4: float = 440.0,
 ) -> NoteAnalysisResult:
 
-    midi_expected = freq_to_midi(expected_freq)
+    midi_expected = freq_to_midi(expected_freq, a4)
     print(f"\n🎹  {bold(note_name)} expected → MIDI {midi_expected} | {expected_freq:.2f} Hz")
 
     start_all = time.perf_counter()
@@ -482,7 +483,7 @@ def analyze_note(
         print(red("❌ Aucun seed primaire valide."))
         return NoteAnalysisResult(
             midi=int(round(midi_expected)),
-            note_name=freq_to_note(expected_freq),
+            note_name=freq_to_note(expected_freq, a4),
             valid=False,
             f0=None,
             confidence=0.0,
@@ -494,7 +495,7 @@ def analyze_note(
     seed_method = seed_decision.selected.method
 
     dev_seed_cents = _cents_delta(f0_seed, expected_freq)
-    seed_note_name = freq_to_note(f0_seed)
+    seed_note_name = freq_to_note(f0_seed, a4)
 
     print(green(
         f"🌱 primary seed {seed_method} → {f0_seed:.3f} Hz | "
@@ -524,8 +525,8 @@ def analyze_note(
     f0_ref = float(refine_decision.f0_refined)
     print(gray(f"🔧 HP refine → seed={f0_seed:.3f} | refined={f0_ref:.3f}"))
 
-    refined_note_name = freq_to_note(f0_ref)
-    refined_midi = int(round(freq_to_midi(f0_ref)))
+    refined_note_name = freq_to_note(f0_ref, a4)
+    refined_midi = int(round(freq_to_midi(f0_ref, a4)))
     dev_cents = _cents_delta(f0_ref, expected_freq)
 
     # ──────────────────────────────────────────────
@@ -533,7 +534,7 @@ def analyze_note(
     # ──────────────────────────────────────────────
 
     uninformed_mismatch_resolver = None
-    expected_note_name = freq_to_note(expected_freq)
+    expected_note_name = freq_to_note(expected_freq, a4)
 
     if use_informed_expected and seed_decision.selected is not None:
         if refined_note_name != expected_note_name:
@@ -546,9 +547,7 @@ def analyze_note(
 
             if uninformed_mismatch_resolver is not None:
                 alt_f0 = float(uninformed_mismatch_resolver["f0"])
-                alt_note_name = str(
-                    uninformed_mismatch_resolver.get("note") or freq_to_note(alt_f0)
-                )
+                alt_note_name = freq_to_note(alt_f0, a4)
                 alt_conf = float(uninformed_mismatch_resolver.get("confidence") or 0.0)
                 alt_method = str(
                     uninformed_mismatch_resolver.get("method") or "detect_f0_seed_uninformed"
@@ -564,7 +563,7 @@ def analyze_note(
                     seed_confidence = max(seed_confidence, alt_conf)
                     seed_method = alt_method
                     dev_seed_cents = _cents_delta(f0_seed, expected_freq)
-                    seed_note_name = freq_to_note(f0_seed)
+                    seed_note_name = freq_to_note(f0_seed, a4)
 
                     refine_decision, refine_timings = _refine_precision_from_seed(
                         signal=signal,
@@ -583,8 +582,8 @@ def analyze_note(
                     ))
 
                     f0_ref = float(refine_decision.f0_refined)
-                    refined_note_name = freq_to_note(f0_ref)
-                    refined_midi = int(round(freq_to_midi(f0_ref)))
+                    refined_note_name = freq_to_note(f0_ref, a4)
+                    refined_midi = int(round(freq_to_midi(f0_ref, a4)))
                     dev_cents = _cents_delta(f0_ref, expected_freq)
 
                     print(gray(
@@ -908,9 +907,9 @@ def analyze_note(
 
         append_diagnosis_row({
             "timestamp": timestamp,
-            "expected_note": freq_to_note(expected_freq),
+            "expected_note": freq_to_note(expected_freq, a4),
             "expected_freq": fmt(expected_freq),
-            "f0_seed_note": freq_to_note(f0_seed),
+            "f0_seed_note": freq_to_note(f0_seed, a4),
 
             "yinp_mode": yin_partition_mode if use_uninformed_partitioned else "",
             "yinp_f0": fmt(seed_decision.partitioned_f0)

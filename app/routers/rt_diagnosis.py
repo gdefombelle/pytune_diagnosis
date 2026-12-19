@@ -231,7 +231,7 @@ async def ws_diagnosis(ws: WebSocket):
                 note_expected = meta["note_expected"]
                 reference, a4 = resolve_reference(meta)
                 expected_freq = midi_to_freq(note_expected, a4)
-                expected_note_name = freq_to_note(expected_freq)
+                expected_note_name = freq_to_note(expected_freq, a4)
                 diagnosis_mode = (meta.get("diagnosis_mode") or "full_chromatic").lower()
                 sequence_policy = (meta.get("sequence_policy") or "strict_order").lower()
                 # --- Choix stratégie F0 selon le mode de diag ---
@@ -302,6 +302,7 @@ async def ws_diagnosis(ws: WebSocket):
                             yin_partition_mode="cents_250",
                             yin_target_width_oct=1.0,
                             yin_max_depth=5,
+                            a4=a4,
                         )
                         results.append({
                             "stream_index": i,
