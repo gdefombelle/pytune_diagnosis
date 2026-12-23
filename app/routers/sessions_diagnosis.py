@@ -1,7 +1,8 @@
 # pytune_diagnosis/sessions_diagnosis.py
 import logging
 
-from fastapi import APIRouter, Depends, HTTPException, Response
+from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Response
+from tortoise.transactions import in_transaction
 from tortoise.exceptions import DoesNotExist
 from pytune_auth_common.models.schema import UserOut
 from pytune_auth_common.services.auth_checks import get_current_user
@@ -11,12 +12,11 @@ from pytune_data.models import (
     DiagnosisNote,
     DiagnosisSessionStatus,
     User,
-    UserPianoModel
+    UserStatusEnum
 )
 
 from pytune_data.schemas import (
     CreateSessionRequest, 
-    UpdateSessionStatusRequest, 
     UpdateSessionStatusRequest,
     AddNoteRequest
 )
@@ -24,6 +24,7 @@ from typing import List, Optional
 from pytune_dsp.types.contract_v1 import TuningProfile
 from ..contract.measurement import MeasurementPayload, note_create_kwargs
 from ..tuning.store import compute_and_store, require_tuning_profile
+from ..services.report_delivery import DELIVERY, client_data, prepare_delivery, reserve
 from ..utils.reference import session_create_kwargs, session_reference
 
 logger = logging.getLogger(__name__)
@@ -63,7 +64,7 @@ async def create_session(
         user=user,
         pianomodel_user_id=req.pianomodel_user_id,
         status=DiagnosisSessionStatus.CREATED,
-        **session_create_kwargs(req.data),
+        **session_create_kwargs(client_data(req.data)),
     )
 
     return {
@@ -131,19 +132,51 @@ async def get_session(session_id: int, user_out: UserOut = Depends(get_current_u
 async def update_session(
     session_id: int,
     req: UpdateSessionStatusRequest,
-    user_out: UserOut = Depends(get_current_user)
+    background: BackgroundTasks,
+    user_out: UserOut = Depends(get_current_user),
+    email_report: bool = False,
+    x_user_lang: Optional[str] = Header(default=None),
 ):
-    try:
-        user = await User.get(id=user_out.id)
-        session = await DiagnosisSession.get(id=session_id, user=user)
-    except DoesNotExist:
-        raise HTTPException(404, "Session not found")
+    return await _update(session_id, user_out.id, background, x_user_lang, req, email_report)
 
-    session.status = req.status
-    if req.data:
-        session.data = {**(session.data or {}), **req.data}
-    await session.save()
 
+@router.post("/{session_id}/email-report", summary="Request both PDFs for my account")
+async def email_report(
+    session_id: int,
+    background: BackgroundTasks,
+    user_out: UserOut = Depends(get_current_user),
+    x_user_lang: Optional[str] = Header(default=None),
+):
+    return await _update(session_id, user_out.id, background, x_user_lang, None, True)
+
+
+async def _update(session_id, user_id, background, lang, req, email_requested):
+    manual = req is None
+    request_id = None
+    async with in_transaction() as db:
+        session = await DiagnosisSession.select_for_update(using_db=db).get_or_none(
+            id=session_id, user_id=user_id,
+        )
+        if session is None:
+            raise HTTPException(404, "Session not found")
+        if manual and session.status != DiagnosisSessionStatus.FINISHED:
+            raise HTTPException(409, "Diagnosis not finished")
+        if not manual:
+            session.status = req.status
+            session.data = {**(session.data or {}), **client_data(req.data)}
+        if email_requested and session.status == DiagnosisSessionStatus.FINISHED:
+            user = await User.get(id=user_id).using_db(db)
+            request_id = reserve(
+                session, confirmed=user.status == UserStatusEnum.EMAIL_CONFIRMED,
+                lang=lang or user.language, manual=manual,
+            )
+        await session.save(using_db=db, update_fields=["data"] if manual else ["status", "data", "updated_at"])
+
+    if request_id:
+        background.add_task(prepare_delivery, session.id, request_id)
+    if manual:
+        state = session.data[DELIVERY]
+        return {"status": state["status"], "updated_at": state["updated_at"]}
     return {"ok": True, "status": session.status.name}
 
 
@@ -156,7 +189,7 @@ async def delete_session(session_id: int, user_out: UserOut = Depends(get_curren
         raise HTTPException(404, "Session not found")
 
     session.status = DiagnosisSessionStatus.CANCELLED
-    await session.save()
+    await session.save(update_fields=["status", "updated_at"])
     return {"ok": True}
     
 
@@ -185,8 +218,9 @@ async def add_note(
             if reference != session_reference(session.data, stored=session.reference):
                 logger.warning("reference_mismatch session_id=%s midi=%s", session_id, req.midi)
         if session.status == DiagnosisSessionStatus.CREATED:
-            session.status = DiagnosisSessionStatus.RUNNING
-            await session.save()
+            await DiagnosisSession.filter(id=session.id, status=DiagnosisSessionStatus.CREATED).update(
+                status=DiagnosisSessionStatus.RUNNING,
+            )
     except DoesNotExist:
         raise HTTPException(404, "Session not found")
 
