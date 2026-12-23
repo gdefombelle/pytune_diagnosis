@@ -4,7 +4,7 @@ import logging
 
 import pytest
 
-from app.utils.reference import resolve_reference
+from app.utils.reference import resolve_reference, session_create_kwargs
 from pytune_dsp.types.contract_v1 import DiagnosisReference
 from pytune_dsp.utils.note_utils import midi_to_freq
 
@@ -20,6 +20,19 @@ def test_reference_at_415_hz():
     assert isinstance(reference, DiagnosisReference)
     assert reference.model_dump() == REFERENCE
     assert a4 == 415
+
+
+def test_creation_freezes_valid_reference_separately_from_session_data():
+    data = {"reference": {**REFERENCE, "midi_range": [21, 105]}, "diagnosis_mode": "full"}
+    fields = session_create_kwargs(data)
+    assert fields == {"data": data, "reference": data["reference"], "schema_version": 1}
+    data["reference"]["midi_range"][1] = 108
+    assert fields["reference"]["midi_range"] == [21, 105]
+
+
+@pytest.mark.parametrize("data", [None, {"mode": "old"}, {"reference": {**REFERENCE, "a4_hz": 500}}])
+def test_legacy_creation_preserves_data_without_marking_it_v1(data):
+    assert session_create_kwargs(data) == {"data": data or {}}
 
 
 @pytest.mark.parametrize(

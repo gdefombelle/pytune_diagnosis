@@ -24,6 +24,7 @@ from typing import List, Optional
 from pytune_dsp.types.contract_v1 import TuningProfile
 from ..contract.measurement import MeasurementPayload, note_create_kwargs
 from ..tuning.store import compute_and_store, require_tuning_profile
+from ..utils.reference import session_create_kwargs, session_reference
 
 logger = logging.getLogger(__name__)
 
@@ -62,7 +63,7 @@ async def create_session(
         user=user,
         pianomodel_user_id=req.pianomodel_user_id,
         status=DiagnosisSessionStatus.CREATED,
-        data=req.data or {}
+        **session_create_kwargs(req.data),
     )
 
     return {
@@ -181,7 +182,7 @@ async def add_note(
             low, high = reference.midi_range
             if not low <= req.midi <= high:
                 raise HTTPException(422, "MIDI outside measurement reference range")
-            if reference.model_dump(mode="json") != session.reference:
+            if reference != session_reference(session.data, stored=session.reference):
                 logger.warning("reference_mismatch session_id=%s midi=%s", session_id, req.midi)
         if session.status == DiagnosisSessionStatus.CREATED:
             session.status = DiagnosisSessionStatus.RUNNING

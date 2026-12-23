@@ -40,6 +40,9 @@ WORKDIR /app/src/services/pytune_diagnosis
 # Copier tout le workspace + la venv
 COPY --from=builder /app /app
 
+# Rapport de diagnostic. Une valeur de 0 au lancement neutralise le calcul.
+ENV PYTUNE_STRETCH_PROFILE_ENABLED=1
+
 EXPOSE 8008
 
 # Lancement via la venv globale créée par UV

@@ -5,10 +5,10 @@ from __future__ import annotations
 import math
 from typing import TYPE_CHECKING
 
-from pydantic import ValidationError
-
 from pytune_dsp.tuning.inputs import NoteInput, SolverInput, normalize_offsets
 from pytune_dsp.types.contract_v1 import DiagnosisReference
+
+from ..utils.reference import session_reference
 
 if TYPE_CHECKING:
     from pytune_data.models import DiagnosisNote, DiagnosisSession
@@ -75,9 +75,8 @@ async def temperament_offsets(code: str, db: BaseDBAsyncClient) -> tuple[float, 
 async def solver_input(session: DiagnosisSession, notes: list[DiagnosisNote],
                        db: BaseDBAsyncClient) -> tuple[SolverInput, set[str]]:
     warnings = set()
-    try:
-        reference = DiagnosisReference.model_validate(getattr(session, "reference", None))
-    except ValidationError:
+    reference = session_reference(session.data, stored=getattr(session, "reference", None))
+    if reference is None:
         reference = DiagnosisReference(a4_hz=440, temperament_code="equal_temperament", midi_range=[21, 108])
         warnings.add("legacy_session")
 

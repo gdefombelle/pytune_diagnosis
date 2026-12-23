@@ -92,6 +92,40 @@ def test_bad_reference_and_custom_profile(reference):
     assert warnings == {"legacy_session", "custom_profile_ignored"}
 
 
+@pytest.mark.parametrize("stored", [None, REFERENCE | {"midi_range": [108, 21]}])
+def test_studio_data_reference_preserves_85_key_piano_and_pitch(stored):
+    ref = REFERENCE | {"midi_range": [21, 105]}
+    data = {"reference": ref, "stretch_profile": {"profile_code": "gentle"}}
+    notes = [
+        note(midi=midi, f0=415 * 2 ** ((midi - 69) / 12), confidence=0.95,
+             b_fit=dict(B=0.0002, status="ok", n_partials=5, rms_cents=1.0))
+        for midi in range(21, 106)
+    ]
+    inp, warnings = asyncio.run(solver_input(session(reference=stored, data=data), notes, None))
+    assert not warnings
+    profile = build_tuning_profile(inp, extra_warnings=warnings)
+    assert profile.reference.model_dump() == ref
+    assert profile.algorithm.interval_profile == "gentle"
+    assert profile.coverage.missing_midi == []
+    assert [p.midi for p in profile.measured_curve.points] == list(range(21, 106))
+    assert profile.measured_curve.points[69 - 21].cents == pytest.approx(0)
+    assert "legacy_session" not in profile.quality.warnings
+
+
+def test_frozen_column_takes_precedence_over_subsequent_data():
+    data = {"reference": REFERENCE | {"a4_hz": 442}}
+    inp, warnings = asyncio.run(solver_input(session(data=data), [], None))
+    assert inp.reference.model_dump() == REFERENCE
+    assert not warnings
+
+
+@pytest.mark.parametrize("data", [None, [], {"reference": REFERENCE | {"midi_range": [21, 110]}}])
+def test_no_valid_reference_keeps_legacy_default(data):
+    inp, warnings = asyncio.run(solver_input(session(reference=None, data=data), [], None))
+    assert inp.reference.model_dump() == REFERENCE | {"a4_hz": 440}
+    assert warnings == {"legacy_session"}
+
+
 def test_decision_excludes_only_computed_at():
     inp, warnings = asyncio.run(solver_input(
         session(data={"selected_stretch_profile": "wide"}),
