@@ -8,6 +8,7 @@ import asyncio
 import base64
 from datetime import datetime, timezone
 import logging
+import math
 import os
 from uuid import uuid4
 
@@ -20,6 +21,7 @@ from ..utils.reference import session_reference
 logger = logging.getLogger(__name__)
 DELIVERY = "report_delivery"
 RENDER_URL = "http://pytune_pdf_renderer:8011/render/diagnosis"
+NOTE_FIELDS = ("midi", "take", "f0", "confidence", "B_estimate", "analysis_version", "engine")
 
 
 def client_data(data):
@@ -55,6 +57,63 @@ def _pick(data, *fields):
     return {key: data[key] for key in fields if key in data} if isinstance(data, dict) else {}
 
 
+def _finite(value):
+    # JSON booleans are not measurements. Integers must survive the trip to JS.
+    return (type(value) is int and abs(value) < 2**53) or (type(value) is float and math.isfinite(value))
+
+
+def _rank(value):
+    return type(value) is int and 0 < value < 2**53
+
+
+def _measured_partials(spectrum):
+    """Keep actual peaks only. A legacy frequency array cannot tell us the ranks."""
+    peaks = {}
+    for item in spectrum:
+        if not isinstance(item, dict) or item.get("source") != "measured":
+            continue
+        rank, freq = item.get("k"), item.get("freq_hz")
+        if not _rank(rank) or rank in peaks or not _finite(freq) or freq <= 0:
+            continue
+        peak = {"k": rank, "freq_hz": freq, "source": "measured"}
+        amp, snr = item.get("amp"), item.get("snr_db")
+        if _finite(amp) and 0 <= amp <= 1:
+            peak["amp"] = amp
+        if _finite(snr):
+            peak["snr_db"] = snr
+        peaks[rank] = peak
+    return list(peaks.values())
+
+
+def _report_note(row):
+    note = _pick(row, *NOTE_FIELDS)
+    spectrum = row.get("partials_v1")
+    if spectrum is None:
+        spectrum = row.get("partials")
+    if isinstance(spectrum, list):
+        note["partial_count"] = len(spectrum)
+        if peaks := _measured_partials(spectrum):
+            note["partials_v1"] = peaks
+
+    note["reference"] = _pick(row.get("reference"), "midi_range", "a4_hz", "temperament_code") or None
+    fit = _pick(row.get("b_fit"), "B", "status", "n_partials", "ranks_used")
+    ranks = fit.pop("ranks_used", None)
+    if isinstance(ranks, list):
+        fit["ranks_used"] = list(dict.fromkeys(k for k in ranks if _rank(k)))
+    note["b_fit"] = fit or None
+
+    unison = _pick(row.get("unison"), "detected_n_components", "beat_hz_estimate", "confidence", "components_f0_band")
+    band = unison.pop("components_f0_band", None)
+    if isinstance(band, list) and band:
+        # The DSP computes the beat from the first two peaks in amplitude order.
+        # Dropping one invalid peak could silently associate a different pair.
+        freqs = [p.get("freq") if isinstance(p, dict) else None for p in band[:3]]
+        if all(_finite(hz) and hz > 0 for hz in freqs):
+            unison["components_f0_band"] = [{"freq": hz} for hz in freqs]
+    note["unison"] = unison or None
+    return note
+
+
 class IncompleteSession(ValueError):
     """Studio finished while one or more note writes were still in flight."""
 
@@ -67,8 +126,7 @@ async def active_notes(session, model):
         if delay:
             await asyncio.sleep(delay)
         notes = await model.filter(session_id=session.id, is_active=True).order_by("midi").values(
-            "midi", "take", "f0", "confidence", "b_fit", "B_estimate", "unison", "analysis_version",
-            "engine", "reference", "partials_v1", "partials",
+            *NOTE_FIELDS, "b_fit", "unison", "reference", "partials_v1", "partials",
         )
         if type(expected) is int and len({n["midi"] for n in notes}) < expected:
             continue
@@ -88,17 +146,7 @@ async def report_data(session):
     if not piano:
         raise ValueError("Piano unavailable")
 
-    notes = await active_notes(session, DiagnosisNote)
-    for n in notes:
-        spectrum = n.pop("partials_v1")
-        legacy = n.pop("partials")
-        if spectrum is None:
-            spectrum = legacy
-        if isinstance(spectrum, list):
-            n["partial_count"] = len(spectrum)
-        n["reference"] = _pick(n["reference"], "midi_range", "a4_hz", "temperament_code") or None
-        n["unison"] = _pick(n["unison"], "detected_n_components", "beat_hz_estimate", "confidence") or None
-        n["b_fit"] = _pick(n["b_fit"], "B", "status", "n_partials") or None
+    notes = [_report_note(row) for row in await active_notes(session, DiagnosisNote)]
 
     ref = session_reference(session.data, stored=session.reference)
     profile = None

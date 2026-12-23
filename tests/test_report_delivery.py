@@ -8,8 +8,74 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from app.services.report_delivery import (
-    DELIVERY, IncompleteSession, active_notes, client_data, reserve, render_attachments,
+    DELIVERY, IncompleteSession, _report_note, active_notes, client_data, reserve, render_attachments,
 )
+
+
+def test_report_note_exposes_only_measured_ranked_peaks_and_unison_frequencies():
+    second = {"k": 2, "freq_hz": 883.1, "source": "measured", "amp": 1, "snr_db": 42.5}
+    fourth = {"k": 4, "freq_hz": 1770, "source": "measured", "amp": 0.0, "snr_db": -1}
+    row = {
+        "midi": 69, "take": 2, "f0": 441.28, "debug": "private",
+        "partials": [883.1, 1200, 1770],
+        "partials_v1": [
+            {**second, "audio_url": "private", "model_dev_cents": 13},
+            {"k": 3, "freq_hz": 1200, "source": "reconstructed"},
+            fourth,
+        ],
+        "b_fit": {"status": "ok", "n_partials": 2, "ranks_used": [2, 4], "reason": "private"},
+        "unison": {
+            "beat_hz_estimate": 1.5, "detected_n_components": 3,
+            "components_f0_band": [
+                {"freq": 442, "amp": 1, "debug": "private"}, {"freq": 440.5}, {"freq": 441}, {"freq": 438}
+            ],
+            "harmonics": [{"html": "private"}],
+        },
+    }
+    assert _report_note(row) == {
+        "midi": 69, "take": 2, "f0": 441.28, "reference": None,
+        "partial_count": 3, "partials_v1": [second, fourth],
+        "b_fit": {"status": "ok", "n_partials": 2, "ranks_used": [2, 4]},
+        "unison": {
+            "beat_hz_estimate": 1.5, "detected_n_components": 3,
+            "components_f0_band": [{"freq": 442}, {"freq": 440.5}, {"freq": 441}],
+        },
+    }
+
+
+def test_report_note_filters_malformed_partial_fields_without_losing_valid_frequencies():
+    peak = {"source": "measured", "k": 2, "freq_hz": 880}
+    invalid_ranks = [True, -1, 0, 1.5, "3", 2**53, {"url": "private"}]
+    invalid_freqs = [False, 0, -1, "440", None, float("nan"), float("inf")]
+    row = {
+        "partials_v1": [
+            {**peak, "amp": float("inf"), "snr_db": True},
+            {**peak, "freq_hz": 999},
+            {"k": 3, "freq_hz": 1320}, 1760, None,
+            *({**peak, "k": k} for k in invalid_ranks),
+            *({**peak, "k": 5, "freq_hz": hz} for hz in invalid_freqs),
+        ],
+        "b_fit": {"ranks_used": [2, *invalid_ranks, 2]},
+    }
+    note = _report_note(row)
+    assert note["partials_v1"] == [peak]
+    assert note["b_fit"]["ranks_used"] == [2]
+
+
+@pytest.mark.parametrize("invalid", [None, {}, {"freq": 0}, {"freq": True}, {"freq": "441"}, {"freq": float("nan")}])
+def test_report_note_never_substitutes_a_third_unison_peak_for_an_invalid_second(invalid):
+    note = _report_note({"unison": {
+        "beat_hz_estimate": 2,
+        "components_f0_band": [{"freq": 440}, invalid, {"freq": 442}],
+    }})
+    assert note["unison"] == {"beat_hz_estimate": 2}
+
+
+@pytest.mark.parametrize("structured, count", [(None, 3), ([], 0)])
+def test_report_note_keeps_legacy_count_but_never_invents_partial_ranks(structured, count):
+    note = _report_note({"partials_v1": structured, "partials": [880, 1760, 2200]})
+    assert note["partial_count"] == count
+    assert "partials" not in note and "partials_v1" not in note
 
 
 def test_server_controls_delivery_and_uses_studio_language():
