@@ -24,6 +24,11 @@ WORKDIR /app/src/services/pytune_diagnosis
 # Installer dans /app/.venv
 RUN uv sync --no-dev
 
+# Monocorde, en comparaison. Roue privée, hors de uv.lock qui est commun à tous les services.
+RUN cd /app/src/packages/pytune_dsp/vendor && sha256sum -c SHA256SUMS \
+    && uv pip install --python /app/.venv/bin/python --no-deps --no-index ./monocorde-*.whl \
+    && /app/.venv/bin/python /app/src/services/pytune_diagnosis/app/scripts/check_monocorde.py
+
 
 # ===============================
 # Étape 2 : Image finale
@@ -42,6 +47,9 @@ COPY --from=builder /app /app
 
 # Rapport de diagnostic. Une valeur de 0 au lancement neutralise le calcul.
 ENV PYTUNE_STRETCH_PROFILE_ENABLED=1
+
+# Comparaison de Monocorde avec Essentia. 0 au lancement la coupe.
+ENV PYTUNE_DIAG_COMPARE=1
 
 EXPOSE 8008
 
