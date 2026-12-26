@@ -14,6 +14,7 @@ from pytune_dsp.utils.note_utils import freq_to_note, midi_to_freq
 from pytune_dsp.utils.pianos import infer_era_from_year
 
 from app.contract.measurement import build_measurement
+from app.core import engine_compare
 from app.core.diagnosis_pipeline import analyze_note
 from app.services.sse_publisher import publish_event
 from app.models.models import slim_note_analysis
@@ -287,9 +288,11 @@ async def ws_diagnosis(ws: WebSocket):
 
                 # 2️⃣ Analyse de chaque flux
                 results = []
+                analysis_ms = []
                 for i, (sr, sig, meta_stream) in enumerate(signals):
                     dur = len(sig) / sr
                     try:
+                        started = time.perf_counter()
                         res: NoteAnalysisResult = analyze_note(
                             note_name=expected_note_name,
                             expected_freq=expected_freq,
@@ -305,6 +308,7 @@ async def ws_diagnosis(ws: WebSocket):
                             yin_max_depth=5,
                             a4=a4,
                         )
+                        analysis_ms.append(1000 * (time.perf_counter() - started))
                         results.append({
                             "stream_index": i,
                             "duration_s": dur,
@@ -313,9 +317,11 @@ async def ws_diagnosis(ws: WebSocket):
                             "analysis": res.model_dump(),
                         })
                     except Exception as e:
+                        if len(analysis_ms) == i:
+                            analysis_ms.append(1000 * (time.perf_counter() - started))
                         results.append({
                             "stream_index": i,
-                            "error": str(e),
+                            "error": f"{type(e).__name__}: {e}",
                         })
 
                 # 3️⃣ Sélection du meilleur flux (confiance max)
@@ -379,6 +385,15 @@ async def ws_diagnosis(ws: WebSocket):
                     "payload": payload   # ⬅️ intègre tout dedans
                 }
                 await publish_event(event)
+                engine_compare.schedule(
+                    signals,
+                    engine_compare.Request(
+                        midi=note_expected, expected_freq=expected_freq, policy=sequence_policy,
+                        reference=reference, a4=a4, piano_type=piano_type, era=piano_era,
+                        compute_inharm=meta.get("compute_inharm", False), session_id=meta.get("sessionId"),
+                    ),
+                    results, analysis_ms,
+                )
                 asyncio.create_task(
                     _upload_diag_audio_batch_background(
                         session_id=meta.get("sessionId"),
